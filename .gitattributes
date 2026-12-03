@@ -1,0 +1,4 @@
+# Windows batch files need CRLF line endings
+*.bat text eol=crlf
+*.ico binary
+*.png binary
