@@ -11,15 +11,20 @@ internal static class RtfText
         "fonttbl", "colortbl", "stylesheet", "info", "pict", "object", "objdata", "themedata",
         "colorschememapping", "latentstyles", "datastore", "xmlnstbl", "listtable", "listoverridetable",
         "rsidtbl", "generator", "filetbl", "revtbl", "fldinst", "mmathPr", "pgdsctbl", "shppict",
-        "nonshppict", "shpinst", "userprops", "xform", "wgrffmtfilter", "panose", "falt", "fontemb",
+        "nonshppict", "sp", "shprslt", "userprops", "xform", "wgrffmtfilter", "panose", "falt", "fontemb",
         "fontfile", "bkmkstart", "bkmkend", "template", "operator", "author", "title", "subject",
     };
+
+    // Written as "\*\shpinst", which normally means "skip me", but these hold the text of text boxes.
+    // (Their fallback copy, \shprslt, is in the list above so the text isn't counted twice.)
+    private static readonly HashSet<string> TextBoxDestinations = new(StringComparer.Ordinal) { "shpinst", "do" };
 
     public static string ToPlainText(string rtf)
     {
         var sb = new StringBuilder(rtf.Length / 2);
         var stack = new Stack<(bool Skip, int Uc)>();
         bool skip = false;
+        bool starred = false; // just saw \* in a group that wasn't being skipped
         int uc = 1;          // number of fallback chars that follow a \uN
         int skipChars = 0;   // fallback chars still to swallow
         Encoding codePage = Encoding.GetEncoding(1252);
@@ -50,10 +55,12 @@ internal static class RtfText
             {
                 case '{':
                     stack.Push((skip, uc));
+                    skipChars = 0;
                     i++;
                     continue;
                 case '}':
                     if (stack.Count > 0) (skip, uc) = stack.Pop();
+                    skipChars = 0;
                     i++;
                     continue;
                 case '\r':
@@ -99,7 +106,7 @@ internal static class RtfText
                     case '\\' or '{' or '}': Emit(d); break;
                     case '~': Emit(' '); break;
                     case '_': Emit('-'); break;
-                    case '*': skip = true; break; // ignorable destination
+                    case '*': starred = !skip; skip = true; break; // ignorable destination
                     case '\r' or '\n': Emit('\n'); break;
                 }
                 continue;
@@ -117,6 +124,9 @@ internal static class RtfText
             if (i > numStart && long.TryParse(rtf.AsSpan(numStart, Math.Min(i - numStart, 10)), out long v))
                 param = (int)Math.Clamp(negative ? -v : v, int.MinValue, int.MaxValue);
             if (i < n && rtf[i] == ' ') i++; // delimiter space belongs to the control word
+
+            if (starred && TextBoxDestinations.Contains(word)) skip = false;
+            starred = false;
 
             switch (word)
             {

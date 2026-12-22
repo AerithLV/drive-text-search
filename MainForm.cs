@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 
 namespace DriveTextSearch;
 
@@ -13,17 +14,20 @@ internal sealed class MainForm : Form
     private readonly ComboBox _driveCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 360 };
     private readonly Button _refreshButton = new() { Text = "Refresh", AutoSize = true };
     private readonly Button _browseButton = new() { Text = "Browse folder…", AutoSize = true };
-    private readonly CheckBox _allDrivesCheck = new() { Text = "Show all drives (USB hard drives sometimes appear as local disks)", AutoSize = true };
+    private readonly CheckBox _allDrivesCheck = new() { Text = "Show all drives (built-in and network too)", AutoSize = true };
 
     private readonly TextBox _queryBox = new() { PlaceholderText = "Type the word or phrase to find…" };
     private readonly CheckBox _matchCaseCheck = new() { Text = "Match case", AutoSize = true };
     private readonly CheckBox _wholeWordCheck = new() { Text = "Whole word", AutoSize = true };
+    private readonly CheckBox _accentsCheck = new() { Text = "Ignore accents", AutoSize = true };
+    private readonly Button _exportButton = new() { Text = "Export results…", AutoSize = true, Enabled = false };
     private readonly Button _searchButton = new() { Text = "Search", AutoSize = true, MinimumSize = new Size(110, 0) };
 
     private readonly CheckBox _wordCheck = new() { Text = "Word (.doc .docx .rtf .odt)", AutoSize = true, Checked = true };
     private readonly CheckBox _pdfCheck = new() { Text = "PDF", AutoSize = true, Checked = true };
     private readonly CheckBox _textCheck = new() { Text = "Text (.txt .csv .log .md …)", AutoSize = true, Checked = true };
-    private readonly CheckBox _officeCheck = new() { Text = "Excel / PowerPoint (.xlsx .pptx .ods .odp)", AutoSize = true, Checked = true };
+    private readonly CheckBox _officeCheck = new() { Text = "Excel / PowerPoint (.xls .xlsx .ppt .pptx .ods .odp)", AutoSize = true, Checked = true };
+    private readonly CheckBox _mailCheck = new() { Text = "Email / e-books (.eml .msg .epub)", AutoSize = true, Checked = true };
     private readonly CheckBox _imageCheck = new() { Text = "Images (.jpg .png .tif — OCR)", AutoSize = true, Checked = true };
     private readonly CheckBox _ocrCheck = new() { Text = "Read scanned PDFs (OCR, slower)", AutoSize = true, Checked = true };
     private readonly ToolTip _toolTip = new() { AutoPopDelay = 15000 };
@@ -48,6 +52,7 @@ internal sealed class MainForm : Form
     };
 
     private readonly StatusStrip _statusStrip = new();
+    private readonly ToolStripStatusLabel _aboutLink = new("About") { IsLink = true };
     private readonly ToolStripStatusLabel _statusLabel = new() { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
     private readonly ToolStripProgressBar _progress = new() { Style = ProgressBarStyle.Marquee, MarqueeAnimationSpeed = 30, Visible = false };
 
@@ -61,6 +66,8 @@ internal sealed class MainForm : Form
     private CancellationTokenSource? _cts;
     private DriveSearcher? _searcher;
     private SearchOptions? _lastOptions;
+    private readonly AppSettings _settings = AppSettings.Load(AppSettings.DefaultPath);
+    private string? _wantedRoot; // the drive the user chose, even while it's unplugged
     private readonly ConcurrentQueue<SearchHit> _pendingHits = new();
     private readonly ConcurrentQueue<SearchProblem> _pendingProblems = new();
     private int _totalMatches;
@@ -82,7 +89,7 @@ internal sealed class MainForm : Form
             if (iconStream is not null) Icon = new Icon(iconStream);
         }
         Font = new Font("Segoe UI", 9F);
-        MinimumSize = new Size(820, 520);
+        MinimumSize = new Size(900, 520);
         StartPosition = FormStartPosition.CenterScreen;
 
         _boldFont = new Font(_previewBox.Font, FontStyle.Bold);
@@ -94,9 +101,11 @@ internal sealed class MainForm : Form
         driveRow.Controls.AddRange(new Control[] { MakeLabel("Search in:"), _driveCombo, _refreshButton, _browseButton, _allDrivesCheck });
 
         // Row 2: what to search for
-        var queryRow = new TableLayoutPanel { ColumnCount = 5, RowCount = 1, AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(0, 4, 0, 0) };
+        var queryRow = new TableLayoutPanel { ColumnCount = 7, RowCount = 1, AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(0, 4, 0, 0) };
         queryRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         queryRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        queryRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        queryRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         queryRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         queryRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         queryRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -104,19 +113,25 @@ internal sealed class MainForm : Form
         _queryBox.Font = new Font("Segoe UI", 11F);
         _matchCaseCheck.Anchor = AnchorStyles.Left;
         _wholeWordCheck.Anchor = AnchorStyles.Left;
+        _accentsCheck.Anchor = AnchorStyles.Left;
         _searchButton.Anchor = AnchorStyles.Left;
+        _exportButton.Anchor = AnchorStyles.Left;
         queryRow.Controls.Add(MakeLabel("Search for:", anchored: true), 0, 0);
         queryRow.Controls.Add(_queryBox, 1, 0);
         queryRow.Controls.Add(_matchCaseCheck, 2, 0);
         queryRow.Controls.Add(_wholeWordCheck, 3, 0);
-        queryRow.Controls.Add(_searchButton, 4, 0);
+        queryRow.Controls.Add(_accentsCheck, 4, 0);
+        queryRow.Controls.Add(_searchButton, 5, 0);
+        queryRow.Controls.Add(_exportButton, 6, 0);
+        _toolTip.SetToolTip(_accentsCheck, "\"cafe\" also finds \"café\", and the other way round.");
 
         // Row 3: file types
         var typesRow = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true, Margin = new Padding(0, 2, 0, 4) };
-        foreach (var cb in new[] { _wordCheck, _pdfCheck, _textCheck, _officeCheck, _imageCheck, _ocrCheck })
+        foreach (var cb in new[] { _wordCheck, _pdfCheck, _textCheck, _officeCheck, _mailCheck, _imageCheck, _ocrCheck })
             cb.Margin = new Padding(3, 6, 12, 3);
         _ocrCheck.Margin = new Padding(20, 6, 12, 3);
-        typesRow.Controls.AddRange(new Control[] { MakeLabel("File types:"), _wordCheck, _pdfCheck, _textCheck, _officeCheck, _imageCheck, _ocrCheck });
+        typesRow.Controls.AddRange(new Control[] { MakeLabel("File types:"), _wordCheck, _pdfCheck, _textCheck, _officeCheck, _mailCheck, _imageCheck, _ocrCheck });
+        ApplySettings();
         ConfigureOcrOption();
 
         // Results
@@ -151,7 +166,7 @@ internal sealed class MainForm : Form
         main.Controls.Add(typesRow, 0, 2);
         main.Controls.Add(_split, 0, 3);
 
-        _statusStrip.Items.AddRange(new ToolStripItem[] { _statusLabel, _progress });
+        _statusStrip.Items.AddRange(new ToolStripItem[] { _statusLabel, _progress, _aboutLink });
 
         Controls.Add(main);
         Controls.Add(_statusStrip);
@@ -164,6 +179,9 @@ internal sealed class MainForm : Form
         _searchButton.Click += async (_, _) => await StartOrStopAsync();
         _refreshButton.Click += (_, _) => RefreshDrives();
         _allDrivesCheck.CheckedChanged += (_, _) => RefreshDrives();
+        _driveCombo.SelectionChangeCommitted += (_, _) => _wantedRoot = (_driveCombo.SelectedItem as DriveItem)?.Root;
+        _exportButton.Click += (_, _) => ExportResults();
+        _aboutLink.Click += (_, _) => ShowAbout();
         _browseButton.Click += (_, _) => BrowseForFolder();
         _resultsList.SelectedIndexChanged += (_, _) => ShowPreview();
         _resultsList.ColumnClick += OnResultsColumnClick;
@@ -176,6 +194,11 @@ internal sealed class MainForm : Form
         ResumeLayout(false);
         PerformLayout();
 
+        if (_settings.Folder is { } folder && Directory.Exists(folder))
+        {
+            _driveCombo.Items.Add(new DriveItem(folder, "Folder: " + folder, true));
+            _wantedRoot = folder;
+        }
         RefreshDrives();
     }
 
@@ -190,6 +213,7 @@ internal sealed class MainForm : Form
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         _cts?.Cancel();
+        SaveSettings();
         base.OnFormClosing(e);
     }
 
@@ -209,11 +233,47 @@ internal sealed class MainForm : Form
         }
     }
 
+    // ------------------------------------------------------------------ settings
+
+    private void ApplySettings()
+    {
+        _matchCaseCheck.Checked = _settings.MatchCase;
+        _wholeWordCheck.Checked = _settings.WholeWord;
+        _accentsCheck.Checked = _settings.IgnoreAccents;
+        _wordCheck.Checked = _settings.Word;
+        _pdfCheck.Checked = _settings.Pdf;
+        _textCheck.Checked = _settings.Text;
+        _officeCheck.Checked = _settings.Office;
+        _mailCheck.Checked = _settings.MailAndBooks;
+        _imageCheck.Checked = _settings.Images;
+        _ocrCheck.Checked = _settings.Ocr;
+        _allDrivesCheck.Checked = _settings.ShowAllDrives;
+    }
+
+    private void SaveSettings()
+    {
+        _settings.MatchCase = _matchCaseCheck.Checked;
+        _settings.WholeWord = _wholeWordCheck.Checked;
+        _settings.IgnoreAccents = _accentsCheck.Checked;
+        _settings.Word = _wordCheck.Checked;
+        _settings.Pdf = _pdfCheck.Checked;
+        _settings.Text = _textCheck.Checked;
+        _settings.Office = _officeCheck.Checked;
+        _settings.MailAndBooks = _mailCheck.Checked;
+        if (_ocrCheck.Tag is null) // otherwise they're only off because this PC has no OCR
+        {
+            _settings.Images = _imageCheck.Checked;
+            _settings.Ocr = _ocrCheck.Checked;
+        }
+        _settings.ShowAllDrives = _allDrivesCheck.Checked;
+        _settings.Folder = _driveCombo.SelectedItem is DriveItem { IsFolder: true } folder ? folder.Root : null;
+        _settings.Save(AppSettings.DefaultPath);
+    }
+
     // ------------------------------------------------------------------ drives
 
     private void RefreshDrives()
     {
-        string? previous = (_driveCombo.SelectedItem as DriveItem)?.Root;
         var folders = _driveCombo.Items.OfType<DriveItem>().Where(d => d.IsFolder).ToList();
 
         _driveCombo.BeginUpdate();
@@ -223,12 +283,13 @@ internal sealed class MainForm : Form
             try
             {
                 if (!d.IsReady) continue;
-                bool removable = d.DriveType == DriveType.Removable;
+                bool usbDisk = d.DriveType == DriveType.Fixed && ExternalDrives.IsExternal(d.Name);
+                bool removable = d.DriveType == DriveType.Removable || usbDisk;
                 if (!removable && !_allDrivesCheck.Checked) continue;
                 if (d.DriveType is DriveType.Unknown or DriveType.NoRootDirectory) continue;
 
                 string label = string.IsNullOrWhiteSpace(d.VolumeLabel) ? "(no label)" : d.VolumeLabel;
-                string display = $"{d.Name}   {label}   —   {DriveKindName(d.DriveType)}, {FormatSize(d.TotalSize)}";
+                string display = $"{d.Name}   {label}   —   {(usbDisk ? "USB / external disk" : DriveKindName(d.DriveType))}, {FormatSize(d.TotalSize)}";
                 _driveCombo.Items.Add(new DriveItem(d.Name, display, false));
             }
             catch (IOException) { }
@@ -238,16 +299,17 @@ internal sealed class MainForm : Form
             _driveCombo.Items.Add(f);
         _driveCombo.EndUpdate();
 
-        var match = _driveCombo.Items.OfType<DriveItem>().FirstOrDefault(d => d.Root == previous);
-        if (match is not null)
-            _driveCombo.SelectedItem = match;
-        else if (_driveCombo.Items.Count > 0)
-            _driveCombo.SelectedIndex = 0;
+        // Never switch to another drive by ourselves: if the chosen one is gone, choose nothing until it's back.
+        _wantedRoot ??= _driveCombo.Items.OfType<DriveItem>().FirstOrDefault()?.Root;
+        var match = _driveCombo.Items.OfType<DriveItem>().FirstOrDefault(d => d.Root == _wantedRoot);
+        if (match is not null) _driveCombo.SelectedItem = match;
+        else _driveCombo.SelectedIndex = -1;
 
         if (_cts is null)
         {
-            _statusLabel.Text = _driveCombo.Items.Count == 0
-                ? "No removable drives found. Plug in a USB drive, tick \"Show all drives\", or use Browse folder…"
+            _statusLabel.Text =
+                _driveCombo.Items.Count == 0 ? "No USB drives found. Plug one in, tick \"Show all drives\", or use Browse folder…"
+                : match is null ? $"{_wantedRoot} isn't in the list any more. Plug it back in, or pick another drive."
                 : "Ready. Type what to look for and press Enter.";
         }
     }
@@ -267,6 +329,7 @@ internal sealed class MainForm : Form
         if (!_driveCombo.Items.Contains(item))
             _driveCombo.Items.Add(item);
         _driveCombo.SelectedItem = item;
+        _wantedRoot = item.Root;
     }
 
     private static string DriveKindName(DriveType type) => type switch
@@ -323,6 +386,7 @@ internal sealed class MainForm : Form
         if (_pdfCheck.Checked) categories |= FileCategory.Pdf;
         if (_textCheck.Checked) categories |= FileCategory.Text;
         if (_officeCheck.Checked) categories |= FileCategory.OtherOffice;
+        if (_mailCheck.Checked) categories |= FileCategory.MailAndBooks;
         if (_imageCheck.Checked && _ocrCheck.Tag is null) categories |= FileCategory.Images;
         if (categories == FileCategory.None)
         {
@@ -340,7 +404,7 @@ internal sealed class MainForm : Form
 
         ClearResults();
         var options = new SearchOptions(query, _matchCaseCheck.Checked, _wholeWordCheck.Checked, categories,
-            UseOcr: _ocrCheck.Checked && _ocrCheck.Tag is null);
+            UseOcr: _ocrCheck.Checked && _ocrCheck.Tag is null, IgnoreAccents: _accentsCheck.Checked);
         _lastOptions = options;
 
         var cts = new CancellationTokenSource();
@@ -362,7 +426,7 @@ internal sealed class MainForm : Form
         }
         catch (Exception ex)
         {
-            outcome = "Search ended early (" + ex.Message + ")";
+            outcome = "Search ended early (" + ex.GetBaseException().Message + ")";
         }
         stopwatch.Stop();
 
@@ -375,7 +439,7 @@ internal sealed class MainForm : Form
         _statusLabel.Text =
             $"{outcome} in {stopwatch.Elapsed.TotalSeconds:0.0}s — searched {searcher.FilesScanned:N0} files, " +
             $"{_resultsList.Items.Count:N0} contain \"{query}\" ({_totalMatches:N0} matches)" +
-            (problems > 0 ? $"; {problems:N0} couldn't be searched (see tab below)." : ".");
+            (problems > 0 ? $"; {problems:N0} couldn't be fully searched (see tab below)." : ".");
 
         if (_resultsList.Items.Count > 0 && _resultsList.SelectedItems.Count == 0)
             _resultsList.Items[0].Selected = true;
@@ -386,11 +450,12 @@ internal sealed class MainForm : Form
         _searchButton.Text = searching ? "Stop" : "Search";
         _searchButton.Enabled = true;
         foreach (Control c in new Control[] { _driveCombo, _refreshButton, _browseButton, _allDrivesCheck, _queryBox,
-                     _matchCaseCheck, _wholeWordCheck, _wordCheck, _pdfCheck, _textCheck, _officeCheck })
+                     _matchCaseCheck, _wholeWordCheck, _accentsCheck, _wordCheck, _pdfCheck, _textCheck, _officeCheck, _mailCheck })
             c.Enabled = !searching;
         _ocrCheck.Enabled = !searching && _pdfCheck.Checked && _ocrCheck.Tag is null;
         _imageCheck.Enabled = !searching && _ocrCheck.Tag is null;
 
+        _exportButton.Enabled = !searching && (_resultsList.Items.Count > 0 || _problemsList.Items.Count > 0);
         _progress.Visible = searching;
         if (searching)
         {
@@ -438,7 +503,7 @@ internal sealed class MainForm : Form
             _problemsList.BeginUpdate();
             while (_pendingProblems.TryDequeue(out var problem))
             {
-                var item = new ListViewItem(Path.GetFileName(problem.Path)) { Tag = problem.Path, ToolTipText = problem.Path };
+                var item = new ListViewItem(Path.GetFileName(problem.Path)) { Tag = problem, ToolTipText = problem.Path + "\n" + problem.Message };
                 item.SubItems.Add(problem.Message);
                 _problemsList.Items.Add(item);
             }
@@ -468,17 +533,24 @@ internal sealed class MainForm : Form
         Append($"{hit.Matches:N0} match{(hit.Matches == 1 ? "" : "es")} — click the file name in the list to open it or its folder.\n\n",
             _italicFont, SystemColors.GrayText);
 
+        var matcher = _lastOptions is null ? null : new TextMatcher(_lastOptions);
         foreach (var snippet in hit.Snippets)
         {
             if (snippet.Location is not null)
                 Append(snippet.Location + "\n", _boldFont, SystemColors.GrayText);
+            int start = _previewBox.TextLength;
             Append(snippet.Text + "\n\n", _previewBox.Font);
+            foreach (var (at, length) in matcher?.Find(snippet.Text) ?? [])
+            {
+                _previewBox.Select(start + at, length);
+                _previewBox.SelectionBackColor = Color.FromArgb(255, 230, 120);
+                _previewBox.SelectionColor = Color.Black;
+            }
         }
 
         if (hit.Matches > hit.Snippets.Count)
             Append($"…plus {hit.Matches - hit.Snippets.Count:N0} more matches not shown.\n", _italicFont, SystemColors.GrayText);
 
-        HighlightQuery();
         _previewBox.Select(0, 0);
         _previewBox.ScrollToCaret();
     }
@@ -489,28 +561,53 @@ internal sealed class MainForm : Form
         _previewBox.SelectionLength = 0;
         _previewBox.SelectionFont = font;
         _previewBox.SelectionColor = color ?? SystemColors.WindowText;
+        _previewBox.SelectionBackColor = _previewBox.BackColor;
         _previewBox.SelectedText = text;
     }
 
-    private void HighlightQuery()
+    // ------------------------------------------------------------------ export and about
+
+    private void ExportResults()
     {
-        if (_lastOptions is null) return;
-        string needle = TextNormalizer.Normalize(_lastOptions.Query).Trim();
-        if (needle.Length == 0) return;
-
-        var finds = RichTextBoxFinds.None;
-        if (_lastOptions.MatchCase) finds |= RichTextBoxFinds.MatchCase;
-        if (_lastOptions.WholeWord) finds |= RichTextBoxFinds.WholeWord;
-
-        int start = 0;
-        while (start < _previewBox.TextLength)
+        using var dialog = new SaveFileDialog
         {
-            int found = _previewBox.Find(needle, start, finds);
-            if (found < 0) break;
-            _previewBox.SelectionBackColor = Color.FromArgb(255, 230, 120);
-            _previewBox.SelectionColor = Color.Black;
-            start = found + needle.Length;
+            Title = "Export results", Filter = "CSV file (opens in Excel)|*.csv", DefaultExt = "csv",
+            FileName = $"Search results {DateTime.Now:yyyy-MM-dd HH.mm}.csv",
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        try
+        {
+            CsvExport.Write(dialog.FileName,
+                _resultsList.Items.Cast<ListViewItem>().Select(i => i.Tag).OfType<SearchHit>(),
+                _problemsList.Items.Cast<ListViewItem>().Select(i => i.Tag).OfType<SearchProblem>(),
+                CultureInfo.CurrentCulture);
+            _statusLabel.Text = "Results saved to " + dialog.FileName;
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            MessageBox.Show(this, $"Couldn't save the file:\n{ex.Message}", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    private void ShowAbout()
+    {
+        string notices = "";
+        using (var stream = typeof(MainForm).Assembly.GetManifestResourceStream("DriveTextSearch.notices.txt"))
+        {
+            if (stream is not null) notices = new StreamReader(stream).ReadToEnd().ReplaceLineEndings("\r\n");
+        }
+        using var about = new Form
+        {
+            Text = "About Drive Text Search", ClientSize = new Size(640, 460), StartPosition = FormStartPosition.CenterParent,
+            Font = Font, MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false, Padding = new Padding(10),
+        };
+        about.Controls.Add(new TextBox
+        {
+            Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill,
+            BackColor = SystemColors.Window, TabStop = false,
+            Text = $"Drive Text Search {Application.ProductVersion.Split('+')[0]}\r\nhttps://github.com/AerithLV/drive-text-search\r\n\r\n{notices}",
+        });
+        about.ShowDialog(this);
     }
 
     // ------------------------------------------------------------------ helpers
@@ -588,7 +685,7 @@ internal sealed class MainForm : Form
         string? path = list.SelectedItems[0].Tag switch
         {
             SearchHit hit => hit.Path,
-            string s => s,
+            SearchProblem problem => problem.Path,
             _ => null,
         };
         if (path is not null) action(path);
@@ -666,6 +763,7 @@ internal sealed class MainForm : Form
                 "Add one in Settings › Time & language › Language & region, then restart this app.");
         }
 
+        _ocrCheck.Enabled = _pdfCheck.Checked && _ocrCheck.Tag is null;
         _pdfCheck.CheckedChanged += (_, _) => _ocrCheck.Enabled = _pdfCheck.Checked && _ocrCheck.Tag is null;
     }
 

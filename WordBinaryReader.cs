@@ -8,21 +8,8 @@ namespace DriveTextSearch;
 /// </summary>
 internal static class WordBinaryReader
 {
-    public static string ExtractText(byte[] data)
+    public static string ExtractText(CompoundFile cf)
     {
-        CompoundFile cf;
-        try
-        {
-            cf = new CompoundFile(data);
-        }
-        catch (Exception)
-        {
-            return ExtractPrintableRuns(data);
-        }
-
-        if (cf.HasRootStream("EncryptedPackage"))
-            throw new UnsupportedContentException("Password-protected document.");
-
         byte[] wordStream = cf.ReadRootStream("WordDocument")
             ?? throw new UnsupportedContentException("Not a Word document (no WordDocument stream).");
 
@@ -47,10 +34,17 @@ internal static class WordBinaryReader
 
         ushort wIdent = BitConverter.ToUInt16(wd, 0);
         ushort nFib = BitConverter.ToUInt16(wd, 2);
-        if (wIdent != 0xA5EC || nFib < 0xC0) throw new InvalidDataException("Pre-Word 97 format.");
-
         ushort flags = BitConverter.ToUInt16(wd, 0x0A);
-        if ((flags & 0x0100) != 0) throw new UnsupportedContentException("Password-protected document.");
+        if (wIdent is 0xA5EC or 0xA5DC && (flags & 0x0100) != 0)
+            throw new UnsupportedContentException("Password-protected document.");
+        if (wIdent == 0xA5DC && nFib < 0xC0 && (flags & 0x0004) == 0)
+        {
+            // Word 6/95, not "fast saved": the text is one block of 8-bit characters.
+            uint from = BitConverter.ToUInt32(wd, 0x18), to = BitConverter.ToUInt32(wd, 0x1C);
+            if (from < to && to <= wd.Length)
+                return CleanWordText(Encoding.GetEncoding(1252).GetString(wd, (int)from, (int)(to - from)));
+        }
+        if (wIdent != 0xA5EC || nFib < 0xC0) throw new InvalidDataException("Pre-Word 97 format.");
 
         byte[] table = cf.ReadRootStream((flags & 0x0200) != 0 ? "1Table" : "0Table")
             ?? throw new InvalidDataException("Missing table stream.");
@@ -163,7 +157,7 @@ internal static class WordBinaryReader
     }
 
     /// <summary>Fallback: pull runs of readable 8-bit and UTF-16LE characters out of binary data.</summary>
-    private static string ExtractPrintableRuns(byte[] data)
+    internal static string ExtractPrintableRuns(byte[] data)
     {
         const int MinRun = 4;
         var sb = new StringBuilder();
@@ -175,11 +169,12 @@ internal static class WordBinaryReader
             run.Clear();
         }
 
-        // 8-bit text
-        foreach (byte b in data)
+        // 8-bit text. Bytes 80-9F are curly quotes, dashes and so on in Windows-1252.
+        string ansi = Encoding.GetEncoding(1252).GetString(data);
+        foreach (char ch in ansi)
         {
-            if (b is >= 0x20 and < 0x7F || b >= 0xA0 || b == (byte)'\t')
-                run.Append((char)b);
+            if (!char.IsControl(ch) || ch == '\t')
+                run.Append(ch);
             else
                 Flush();
         }
@@ -197,170 +192,5 @@ internal static class WordBinaryReader
         Flush();
 
         return sb.ToString();
-    }
-}
-
-/// <summary>Tiny read-only parser for OLE2 / Compound File Binary containers.</summary>
-internal sealed class CompoundFile
-{
-    private const uint MaxRegSect = 0xFFFFFFFA;
-    private const uint NoStream = 0xFFFFFFFF;
-
-    private readonly byte[] _data;
-    private readonly int _sectorSize;
-    private readonly int _miniSectorSize;
-    private readonly uint _miniCutoff;
-    private readonly uint[] _fat;
-    private readonly uint[] _miniFat = [];
-    private readonly byte[] _miniStream = [];
-    private readonly List<Entry> _entries = [];
-
-    private sealed record Entry(string Name, byte Type, uint Left, uint Right, uint Child, uint Start, long Size);
-
-    public CompoundFile(byte[] data)
-    {
-        _data = data;
-        if (data.Length < 512 || BitConverter.ToUInt64(data, 0) != 0xE11AB1A1E011CFD0UL)
-            throw new InvalidDataException("Not an OLE compound file.");
-
-        int sectorShift = BitConverter.ToUInt16(data, 0x1E);
-        int miniShift = BitConverter.ToUInt16(data, 0x20);
-        if (sectorShift is < 7 or > 16 || miniShift is < 2 or > 16)
-            throw new InvalidDataException("Bad sector size.");
-
-        _sectorSize = 1 << sectorShift;
-        _miniSectorSize = 1 << miniShift;
-        uint firstDir = U32(data, 0x30);
-        _miniCutoff = U32(data, 0x38);
-        uint firstMiniFat = U32(data, 0x3C);
-        uint numMiniFat = U32(data, 0x40);
-        uint firstDifat = U32(data, 0x44);
-        uint numDifat = U32(data, 0x48);
-
-        // Locate the FAT sectors via the DIFAT.
-        var fatSectors = new List<uint>();
-        for (int k = 0; k < 109; k++)
-        {
-            uint v = U32(data, 0x4C + 4 * k);
-            if (v < MaxRegSect) fatSectors.Add(v);
-        }
-        int perSector = _sectorSize / 4;
-        uint difat = firstDifat;
-        for (uint i = 0; difat < MaxRegSect && i < numDifat; i++)
-        {
-            long off = SectorOffset(difat);
-            if (off + _sectorSize > data.Length) break;
-            for (int j = 0; j < perSector - 1; j++)
-            {
-                uint v = U32(data, off + 4 * j);
-                if (v < MaxRegSect) fatSectors.Add(v);
-            }
-            difat = U32(data, off + 4 * (perSector - 1));
-        }
-
-        var fat = new List<uint>(fatSectors.Count * perSector);
-        foreach (uint s in fatSectors)
-        {
-            long off = SectorOffset(s);
-            for (int j = 0; j < perSector; j++)
-            {
-                long p = off + 4 * j;
-                fat.Add(p + 4 <= data.Length ? U32(data, p) : 0xFFFFFFFE);
-            }
-        }
-        _fat = fat.ToArray();
-
-        // Directory
-        byte[] dir = ReadChain(firstDir, long.MaxValue, mini: false);
-        for (int off = 0; off + 128 <= dir.Length; off += 128)
-        {
-            int nameLen = BitConverter.ToUInt16(dir, off + 0x40);
-            string name = nameLen is >= 2 and <= 64 ? Encoding.Unicode.GetString(dir, off, nameLen - 2) : "";
-            long size = sectorShift == 9
-                ? BitConverter.ToUInt32(dir, off + 0x78)
-                : (long)Math.Min(BitConverter.ToUInt64(dir, off + 0x78), (ulong)long.MaxValue);
-            _entries.Add(new Entry(
-                name,
-                dir[off + 0x42],
-                U32(dir, off + 0x44),
-                U32(dir, off + 0x48),
-                U32(dir, off + 0x4C),
-                U32(dir, off + 0x74),
-                size));
-        }
-        if (_entries.Count == 0 || _entries[0].Type != 5)
-            throw new InvalidDataException("Missing root entry.");
-
-        if (numMiniFat > 0 && firstMiniFat < MaxRegSect)
-            _miniFat = ToUInts(ReadChain(firstMiniFat, long.MaxValue, mini: false));
-
-        var root = _entries[0];
-        if (root.Start < MaxRegSect && root.Size > 0)
-            _miniStream = ReadChain(root.Start, root.Size, mini: false);
-    }
-
-    public bool HasRootStream(string name) => FindRootChild(name) is { Type: 2 };
-
-    public byte[]? ReadRootStream(string name)
-    {
-        var e = FindRootChild(name);
-        if (e is null || e.Type != 2) return null;
-        if (e.Size == 0) return [];
-        return ReadChain(e.Start, e.Size, mini: e.Size < _miniCutoff);
-    }
-
-    /// <summary>Searches the root storage's children (a red-black tree) for a stream name.</summary>
-    private Entry? FindRootChild(string name)
-    {
-        var stack = new Stack<uint>();
-        var seen = new HashSet<uint>();
-        stack.Push(_entries[0].Child);
-        while (stack.Count > 0)
-        {
-            uint id = stack.Pop();
-            if (id == NoStream || id >= _entries.Count || !seen.Add(id)) continue;
-            var e = _entries[(int)id];
-            if (string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase)) return e;
-            stack.Push(e.Left);
-            stack.Push(e.Right);
-        }
-        return null;
-    }
-
-    private byte[] ReadChain(uint start, long size, bool mini)
-    {
-        int secSize = mini ? _miniSectorSize : _sectorSize;
-        uint[] table = mini ? _miniFat : _fat;
-        byte[] source = mini ? _miniStream : _data;
-
-        using var buffer = new MemoryStream();
-        uint sid = start;
-        int guard = 0;
-        while (sid < MaxRegSect && buffer.Length < size)
-        {
-            if (sid >= table.Length || ++guard > table.Length + 1)
-                throw new InvalidDataException("Corrupt sector chain.");
-            long off = mini ? (long)sid * secSize : SectorOffset(sid);
-            if (off >= source.Length)
-                throw new InvalidDataException("Sector outside file.");
-            int count = (int)Math.Min(secSize, source.Length - off);
-            buffer.Write(source, (int)off, count);
-            sid = table[sid];
-        }
-
-        if (size != long.MaxValue && buffer.Length > size)
-            buffer.SetLength(size);
-        return buffer.ToArray();
-    }
-
-    private long SectorOffset(uint sid) => ((long)sid + 1) * _sectorSize;
-
-    private static uint U32(byte[] b, long offset) => BitConverter.ToUInt32(b, (int)offset);
-
-    private static uint[] ToUInts(byte[] bytes)
-    {
-        var result = new uint[bytes.Length / 4];
-        Buffer.BlockCopy(bytes, 0, result, 0, result.Length * 4);
-        return result;
     }
 }

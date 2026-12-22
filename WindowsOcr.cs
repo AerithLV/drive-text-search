@@ -36,9 +36,10 @@ internal static class WindowsOcr
 
     // ------------------------------------------------------------------ PDF pages
 
-    /// <summary>OCRs the given 1-based PDF page numbers. Returns page number → recognised text.</summary>
+    /// <summary>OCRs the given 1-based PDF page numbers. Returns page number → recognised text.
+    /// Pages that can't be rendered or read are added to <paramref name="failedPages"/>.</summary>
     public static Dictionary<int, string> RecognizePdfPages(
-        string path, IReadOnlyList<int> pageNumbers, CancellationToken ct, Action<int, int>? progress)
+        string path, IReadOnlyList<int> pageNumbers, List<int> failedPages, CancellationToken ct, Action<int, int>? progress)
     {
         var engine = CreateEngine();
         var file = StorageFile.GetFileFromPathAsync(path).AsTask(ct).GetAwaiter().GetResult();
@@ -51,10 +52,20 @@ internal static class WindowsOcr
             ct.ThrowIfCancellationRequested();
             progress?.Invoke(++done, pageNumbers.Count);
             if (number < 1 || number > document.PageCount)
+            {
+                failedPages.Add(number);
                 continue;
+            }
 
-            using var page = document.GetPage((uint)(number - 1));
-            result[number] = RecognizePdfPage(engine, page, ct);
+            try
+            {
+                using var page = document.GetPage((uint)(number - 1));
+                result[number] = RecognizePdfPage(engine, page, ct);
+            }
+            catch (Exception) when (!ct.IsCancellationRequested)
+            {
+                failedPages.Add(number); // one bad page shouldn't lose the others
+            }
         }
         return result;
     }

@@ -7,6 +7,14 @@ internal enum FileKind
     Pdf,
     WordOpenXml,      // .docx .docm .dotx .dotm
     WordBinary,       // .doc .dot (Word 97-2003)
+    ExcelBinary,      // .xls .xlt (Excel 5.0-2003)
+    PowerPointBinary, // .ppt .pps .pot (PowerPoint 97-2003)
+    OutlookMessage,   // .msg
+    Ole,              // any of the four above, once the file signature has been checked
+    Email,            // .eml
+    Epub,
+    Html,
+    Xml,
     Rtf,
     OpenDocument,     // .odt .ods .odp
     ExcelOpenXml,     // .xlsx .xlsm
@@ -23,6 +31,7 @@ internal enum FileCategory
     Text = 4,
     OtherOffice = 8,
     Images = 16,
+    MailAndBooks = 32,
 }
 
 internal static class FileTypes
@@ -56,19 +65,35 @@ internal static class FileTypes
             [".cfg"] = (FileKind.PlainText, FileCategory.Text),
             [".conf"] = (FileKind.PlainText, FileCategory.Text),
             [".json"] = (FileKind.PlainText, FileCategory.Text),
-            [".xml"] = (FileKind.PlainText, FileCategory.Text),
-            [".htm"] = (FileKind.PlainText, FileCategory.Text),
-            [".html"] = (FileKind.PlainText, FileCategory.Text),
+            [".xml"] = (FileKind.Xml, FileCategory.Text),
+            [".htm"] = (FileKind.Html, FileCategory.Text),
+            [".xhtml"] = (FileKind.Html, FileCategory.Text),
+            [".html"] = (FileKind.Html, FileCategory.Text),
             [".nfo"] = (FileKind.PlainText, FileCategory.Text),
             [".srt"] = (FileKind.PlainText, FileCategory.Text),
 
             // Other Office files
+            [".xls"] = (FileKind.ExcelBinary, FileCategory.OtherOffice),
+            [".xlt"] = (FileKind.ExcelBinary, FileCategory.OtherOffice),
+            [".ppt"] = (FileKind.PowerPointBinary, FileCategory.OtherOffice),
+            [".pps"] = (FileKind.PowerPointBinary, FileCategory.OtherOffice),
+            [".pot"] = (FileKind.PowerPointBinary, FileCategory.OtherOffice),
+            [".xltx"] = (FileKind.ExcelOpenXml, FileCategory.OtherOffice),
+            [".xltm"] = (FileKind.ExcelOpenXml, FileCategory.OtherOffice),
+            [".ppsx"] = (FileKind.PowerPointOpenXml, FileCategory.OtherOffice),
+            [".ppsm"] = (FileKind.PowerPointOpenXml, FileCategory.OtherOffice),
+            [".potx"] = (FileKind.PowerPointOpenXml, FileCategory.OtherOffice),
             [".xlsx"] = (FileKind.ExcelOpenXml, FileCategory.OtherOffice),
             [".xlsm"] = (FileKind.ExcelOpenXml, FileCategory.OtherOffice),
             [".pptx"] = (FileKind.PowerPointOpenXml, FileCategory.OtherOffice),
             [".pptm"] = (FileKind.PowerPointOpenXml, FileCategory.OtherOffice),
             [".ods"] = (FileKind.OpenDocument, FileCategory.OtherOffice),
             [".odp"] = (FileKind.OpenDocument, FileCategory.OtherOffice),
+
+            // Emails and e-books
+            [".eml"] = (FileKind.Email, FileCategory.MailAndBooks),
+            [".msg"] = (FileKind.OutlookMessage, FileCategory.MailAndBooks),
+            [".epub"] = (FileKind.Epub, FileCategory.MailAndBooks),
 
             // Images: scans / photos of documents, read with OCR
             [".jpg"] = (FileKind.Image, FileCategory.Images),

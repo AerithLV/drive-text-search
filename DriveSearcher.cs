@@ -1,8 +1,11 @@
+using System.Collections.Concurrent;
+using System.Globalization;
 using System.Text;
 
 namespace DriveTextSearch;
 
-internal sealed record SearchOptions(string Query, bool MatchCase, bool WholeWord, FileCategory Categories, bool UseOcr);
+internal sealed record SearchOptions(string Query, bool MatchCase, bool WholeWord, FileCategory Categories, bool UseOcr,
+    bool IgnoreAccents = false);
 
 internal sealed record Snippet(string? Location, string Text);
 
@@ -17,8 +20,7 @@ internal sealed class DriveSearcher
     private const int ContextChars = 80;
 
     private readonly SearchOptions _options;
-    private readonly string _needle;
-    private readonly StringComparison _comparison;
+    private readonly TextMatcher _matcher;
     private readonly Action<SearchHit> _onHit;
     private readonly Action<SearchProblem> _onProblem;
 
@@ -29,8 +31,7 @@ internal sealed class DriveSearcher
     public DriveSearcher(SearchOptions options, Action<SearchHit> onHit, Action<SearchProblem> onProblem)
     {
         _options = options;
-        _needle = TextNormalizer.Normalize(options.Query).Trim();
-        _comparison = options.MatchCase ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        _matcher = new TextMatcher(options);
         _onHit = onHit;
         _onProblem = onProblem;
     }
@@ -41,7 +42,7 @@ internal sealed class DriveSearcher
 
     public void Run(string root, CancellationToken ct)
     {
-        if (_needle.Length == 0) return;
+        if (_matcher.IsEmpty) return;
 
         var enumOptions = new EnumerationOptions
         {
@@ -59,7 +60,9 @@ internal sealed class DriveSearcher
             MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount / 2, 2, 4),
         };
 
-        Parallel.ForEach(files, parallel, path => SearchFile(path, ct));
+        // NoBuffering hands files out one at a time, so slow OCR files don't pile up behind one worker.
+        Parallel.ForEach(Partitioner.Create(files, EnumerablePartitionerOptions.NoBuffering), parallel,
+            path => SearchFile(path, ct));
     }
 
     private bool IsCandidate(string path)
@@ -85,33 +88,27 @@ internal sealed class DriveSearcher
         var (kind, _) = FileTypes.Classify(path);
         var extractOptions = new ExtractOptions(
             _options.UseOcr,
-            activity => Volatile.Write(ref _currentFile, $"{name}  ({activity})"));
+            activity => Volatile.Write(ref _currentFile, $"{name}  ({activity})"),
+            note => _onProblem(new SearchProblem(path, note)));
 
         try
         {
             var segments = TextExtractor.Extract(path, kind, extractOptions, ct);
             int matches = 0;
-            bool anyText = false;
             var snippets = new List<Snippet>();
 
             foreach (var segment in segments)
             {
                 ct.ThrowIfCancellationRequested();
-                string text = TextNormalizer.Normalize(segment.Text);
-                if (!anyText && !string.IsNullOrWhiteSpace(text)) anyText = true;
-                matches += FindMatches(text, segment.Location, snippets);
+                int found = FindMatches(segment.Text, segment.Location, snippets);
+                // Other ways of writing the same content; only looked at when the main text has no
+                // match, so nothing is counted twice.
+                for (int i = 0; found == 0 && i < (segment.Variants?.Count ?? 0); i++)
+                    found = FindMatches(segment.Variants![i], segment.Location, snippets);
+                matches += found;
             }
 
-            if (kind == FileKind.Pdf && !anyText)
-            {
-                string reason = !_options.UseOcr
-                    ? "Scanned image PDF (no text inside). Tick \"Read scanned PDFs (OCR)\" to search it."
-                    : !WindowsOcr.IsAvailable
-                        ? "Scanned image PDF, but Windows OCR isn't available. Add a language with OCR in Settings › Time & language › Language & region."
-                        : "Scanned image PDF, but OCR couldn't read any text from it.";
-                _onProblem(new SearchProblem(path, reason));
-            }
-            else if (matches > 0)
+            if (matches > 0)
             {
                 DateTime modified;
                 try { modified = File.GetLastWriteTime(path); }
@@ -135,35 +132,17 @@ internal sealed class DriveSearcher
         }
     }
 
-    private int FindMatches(string text, string? location, List<Snippet> snippets)
+    private int FindMatches(string rawText, string? location, List<Snippet> snippets)
     {
+        string text = TextNormalizer.Normalize(rawText);
         int count = 0;
-        int index = 0;
-        while (index <= text.Length - _needle.Length)
+        foreach (var (start, length) in _matcher.Find(text))
         {
-            int found = text.IndexOf(_needle, index, _comparison);
-            if (found < 0) break;
-
-            if (_options.WholeWord && !IsWholeWord(text, found, _needle.Length))
-            {
-                index = found + 1;
-                continue;
-            }
-
             count++;
             if (snippets.Count < MaxSnippetsPerFile)
-                snippets.Add(new Snippet(location, MakeSnippet(text, found, _needle.Length)));
-            index = found + _needle.Length;
+                snippets.Add(new Snippet(location, MakeSnippet(text, start, length)));
         }
         return count;
-    }
-
-    private static bool IsWholeWord(string text, int start, int length)
-    {
-        int end = start + length;
-        bool startOk = start == 0 || !char.IsLetterOrDigit(text[start - 1]) || !char.IsLetterOrDigit(text[start]);
-        bool endOk = end >= text.Length || !char.IsLetterOrDigit(text[end]) || !char.IsLetterOrDigit(text[end - 1]);
-        return startOk && endOk;
     }
 
     private static string MakeSnippet(string text, int start, int length)
@@ -196,6 +175,123 @@ internal sealed class DriveSearcher
         _ when ex.GetType().Name.Contains("Encrypted", StringComparison.OrdinalIgnoreCase) => "Password-protected file.",
         _ => "Couldn't read the file (damaged or unsupported): " + ex.Message,
     };
+}
+
+/// <summary>Finds the search phrase in normalized text, honouring the case / whole word / accent options.</summary>
+internal sealed class TextMatcher
+{
+    private readonly SearchOptions _options;
+    private readonly string _needle;
+    private readonly StringComparison _comparison;
+
+    public TextMatcher(SearchOptions options)
+    {
+        _options = options;
+        _needle = TextNormalizer.Normalize(options.Query).Trim();
+        if (options.IgnoreAccents) _needle = AccentFolder.Fold(_needle, out _);
+        _comparison = options.MatchCase ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+    }
+
+    public bool IsEmpty => _needle.Length == 0;
+
+    /// <summary>Positions refer to <paramref name="normalizedText"/>, even when accents are ignored.</summary>
+    public IEnumerable<(int Start, int Length)> Find(string normalizedText)
+    {
+        if (IsEmpty) yield break;
+        int[]? map = null;
+        string text = _options.IgnoreAccents ? AccentFolder.Fold(normalizedText, out map) : normalizedText;
+
+        int index = 0;
+        while (index <= text.Length - _needle.Length)
+        {
+            int found = text.IndexOf(_needle, index, _comparison);
+            if (found < 0) yield break;
+
+            if (_options.WholeWord && !IsWholeWord(text, found, _needle.Length))
+            {
+                index = found + 1;
+                continue;
+            }
+
+            index = found + _needle.Length;
+            if (map is null)
+            {
+                yield return (found, _needle.Length);
+            }
+            else
+            {
+                int start = map[found];
+                int end = map[index - 1] + 1;
+                while (end < normalizedText.Length && AccentFolder.IsMark(normalizedText[end])) end++;
+                yield return (start, end - start);
+            }
+        }
+    }
+
+    private static bool IsWholeWord(string text, int start, int length)
+    {
+        int end = start + length;
+        bool startOk = start == 0 || !char.IsLetterOrDigit(text[start - 1]) || !char.IsLetterOrDigit(text[start]);
+        bool endOk = end >= text.Length || !char.IsLetterOrDigit(text[end]) || !char.IsLetterOrDigit(text[end - 1]);
+        return startOk && endOk;
+    }
+}
+
+/// <summary>Turns "é" into "e", "ø" into "o" and so on, for Latin, Greek and Cyrillic letters.
+/// Other scripts are left alone, because there the marks change the letter itself.</summary>
+internal static class AccentFolder
+{
+    private const int TableSize = 0x2000;
+    private static readonly string?[] Table = BuildTable(); // null = keep the character
+
+    public static bool IsMark(char c) => c is >= '\u0300' and <= '\u036F';
+
+    /// <param name="map">For each folded character, its index in <paramref name="text"/>; null if nothing changed.</param>
+    public static string Fold(string text, out int[]? map)
+    {
+        map = null;
+        int i = 0;
+        while (i < text.Length && (text[i] >= TableSize || Table[text[i]] is null)) i++;
+        if (i == text.Length) return text;
+
+        var sb = new StringBuilder(text.Length + 16);
+        var positions = new List<int>(text.Length + 16);
+        for (i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            string? folded = c < TableSize ? Table[c] : null;
+            if (folded is null)
+            {
+                sb.Append(c);
+                positions.Add(i);
+                continue;
+            }
+            sb.Append(folded);
+            for (int k = 0; k < folded.Length; k++) positions.Add(i);
+        }
+        map = positions.ToArray();
+        return sb.ToString();
+    }
+
+    private static string?[] BuildTable()
+    {
+        var table = new string?[TableSize];
+        for (int i = 0xC0; i < TableSize; i++)
+        {
+            if (i >= 0x590 && i < 0x1E00) continue;
+            char c = (char)i;
+            if (IsMark(c)) { table[i] = ""; continue; }
+            if (!char.IsLetter(c)) continue;
+            string plain = string.Concat(c.ToString().Normalize(NormalizationForm.FormD)
+                .Where(x => CharUnicodeInfo.GetUnicodeCategory(x) != UnicodeCategory.NonSpacingMark));
+            if (plain.Length > 0 && plain != c.ToString()) table[i] = plain;
+        }
+        // Letters Unicode doesn't treat as "letter + accent".
+        foreach (var (from, to) in new[] { ("ø", "o"), ("Ø", "O"), ("ł", "l"), ("Ł", "L"), ("đ", "d"), ("Đ", "D"),
+                     ("ı", "i"), ("ß", "ss"), ("æ", "ae"), ("Æ", "AE"), ("œ", "oe"), ("Œ", "OE") })
+            table[from[0]] = to;
+        return table;
+    }
 }
 
 /// <summary>Makes text and the search phrase comparable: collapses whitespace/line breaks,
